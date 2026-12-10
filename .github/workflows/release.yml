@@ -1,0 +1,144 @@
+name: Release
+
+on:
+  push:
+    tags:
+      # 仅 vX.Y.Z 形式的 tag 触发打包
+      - "v[0-9]+.[0-9]+.[0-9]+"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # 通过 ldflags 注入版本号的包路径
+  VERSION_PKG: github.com/lbfatcgf/govenpick/internal.appVersion
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -race ./...
+
+  build:
+    name: Build ${{ matrix.label }}
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            label: linux
+            binary: gvp
+            archive: tar.gz
+          - goos: darwin
+            goarch: amd64
+            label: macos
+            binary: gvp
+            archive: tar.gz
+          - goos: windows
+            goarch: amd64
+            label: windows
+            binary: gvp.exe
+            archive: zip
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Resolve tag
+        run: |
+          set -euo pipefail
+          TAG="$GITHUB_REF_NAME"
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::tag $TAG 不匹配 vX.Y.Z"
+            exit 1
+          fi
+          echo "VERSION=$TAG" >> "$GITHUB_ENV"
+
+      - name: Build
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          go build -trimpath -buildvcs=false \
+            -ldflags "-s -w -X $VERSION_PKG=$VERSION" \
+            -o "dist/${{ matrix.binary }}" .
+          file "dist/${{ matrix.binary }}"
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          NAME="govenpick_${{ matrix.label }}_$VERSION"
+          mkdir -p artifacts
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            (cd dist && zip -9 "../artifacts/$NAME.zip" "${{ matrix.binary }}")
+            echo "ARTIFACT=$NAME.zip" >> "$GITHUB_ENV"
+          else
+            (cd dist && tar --owner=0 --group=0 --numeric-owner -czf "../artifacts/$NAME.tar.gz" "${{ matrix.binary }}")
+            echo "ARTIFACT=$NAME.tar.gz" >> "$GITHUB_ENV"
+          fi
+          ls -lh artifacts
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: artifacts/${{ env.ARTIFACT }}
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate checksums
+        working-directory: artifacts
+        run: sha256sum * > SHA256SUMS
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
